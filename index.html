@@ -84,7 +84,7 @@
     <div class="card" style="flex:1; display:flex; flex-direction:column;">
         <div id="messages"></div>
         <div style="display:flex; gap:6px; margin-top:8px;">
-            <input type="text" id="msg-input" placeholder="Message / Emoji likhein..." style="margin:0;">
+            <input type="text" id="msg-input" placeholder="Message / Emoji likhein..." onkeydown="if(event.key==='Enter')sendMessage()" style="margin:0;">
             <button onclick="sendMessage()" style="width:auto; margin:0; padding:0 16px;">Send</button>
         </div>
         <label for="file-input" class="file-btn">📷 Share Photo / Video (Max ~4MB safe)</label>
@@ -94,6 +94,8 @@
 
 <script>
     const PASSCODE = "#zween2x-601219";
+    const DEFAULT_MY_MOBILE = "8120238780";
+    const DEFAULT_PARTNER_MOBILE = "9691601219";
     const CLOUD_SYNC_URL = "https://zween-1219-default-rtdb.asia-southeast1.firebasedatabase.app";
     const DB_NAME = "zween2x_db";
     const STORE_NAME = "history";
@@ -101,16 +103,20 @@
 
     let peer = null, conn = null, currentCall = null, localStream = null;
     let mediaRecorder = null, recordedChunks = [], retryTimer = null;
-    let heartbeatTimer = null, presenceCheckTimer = null, syncTimer = null;
+    let heartbeatTimer = null, presenceCheckTimer = null, syncTimer = null, incomingCallTimer = null;
     let activePairKey = "", myMobile = "", partnerMobile = "";
-    let partnerLastSeen = 0, partnerActive = false, callAnswered = false;
+    let partnerLastSeen = 0, partnerActive = false, callAnswered = false, isSyncing = false;
 
     window.onload = () => {
-        const myMob = localStorage.getItem("zw_my_mobile");
-        const partnerMob = localStorage.getItem("zw_partner_mobile");
-        if (myMob) document.getElementById("my-mobile").value = myMob;
-        if (partnerMob) document.getElementById("partner-mobile").value = partnerMob;
+        const myMob = localStorage.getItem("zw_my_mobile") || DEFAULT_MY_MOBILE;
+        const partnerMob = localStorage.getItem("zw_partner_mobile") || DEFAULT_PARTNER_MOBILE;
+        document.getElementById("my-mobile").value = myMob;
+        document.getElementById("partner-mobile").value = partnerMob;
     };
+
+    function sanitizeDigits(val) {
+        return (val || "").replace(/\D/g, "");
+    }
 
     function openDB() {
         return new Promise((resolve, reject) => {
@@ -129,8 +135,12 @@
 
     async function saveRecord(record, pushCloud = true) {
         const db = await openDB();
-        const tx = db.transaction(STORE_NAME, "readwrite");
-        tx.objectStore(STORE_NAME).put(record);
+        await new Promise((resolve, reject) => {
+            const tx = db.transaction(STORE_NAME, "readwrite");
+            tx.objectStore(STORE_NAME).put(record);
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => reject(tx.error);
+        });
         if (pushCloud && CLOUD_SYNC_URL && activePairKey) {
             pushCloudRecord(record).catch(() => {});
         }
@@ -142,7 +152,7 @@
         const idx = tx.objectStore(STORE_NAME).index("pairKey");
         return new Promise(resolve => {
             const req = idx.getAll(pairKey);
-            req.onsuccess = () => resolve((req.result || []).sort((a, b) => a.ts - b.ts));
+            req.onsuccess = () => resolve((req.result || []).sort((a, b) => (a.ts || 0) - (b.ts || 0)));
             req.onerror = () => resolve([]);
         });
     }
@@ -173,43 +183,51 @@
     }
 
     async function pullCloudSync() {
-        if (!CLOUD_SYNC_URL || !activePairKey) return;
+        if (!CLOUD_SYNC_URL || !activePairKey || isSyncing) return;
+        isSyncing = true;
         try {
-            const res = await fetch(`${cloudRoomPath()}.json`);
+            const res = await fetch(`${cloudRoomPath()}.json`, { cache: "no-store" });
             if (!res.ok) return;
             const data = await res.json();
             if (!data) return;
 
+            let changed = false;
             if (data.items) {
                 const existing = await loadHistory(activePairKey);
                 const byId = new Map(existing.map(r => [r.id, r]));
                 for (const item of Object.values(data.items)) {
                     if (!item || !item.id) continue;
                     const local = byId.get(item.id);
-                    if (!local || (item.edited && !local.edited) || (item.ts || 0) > (local.ts || 0)) {
+                    const remoteEdited = Boolean(item.edited);
+                    const localEdited = Boolean(local && local.edited);
+                    if (!local || (remoteEdited && !localEdited) || (item.ts || 0) > (local.ts || 0)) {
                         const merged = { ...item, buffer: item.buffer || (local && local.buffer) || "" };
                         await saveRecord(merged, false);
+                        changed = true;
                     }
                 }
-                await renderSavedHistory();
+                if (changed) await renderSavedHistory();
             }
 
             if (data.presence && partnerMobile && data.presence[partnerMobile]) {
                 const p = data.presence[partnerMobile];
-                const recent = Date.now() - (p.lastSeen || 0) < 20000;
+                const recent = Date.now() - (p.lastSeen || 0) < 22000;
                 partnerLastSeen = p.lastSeen || 0;
                 partnerActive = Boolean(p.active && recent);
                 updatePresenceUI(partnerActive, partnerLastSeen);
             }
-        } catch (_) {}
+        } catch (_) {
+        } finally {
+            isSyncing = false;
+        }
     }
 
     function checkAuth() {
         const pass = document.getElementById("passcode").value.trim();
-        const myMob = document.getElementById("my-mobile").value.trim();
-        const partnerMob = document.getElementById("partner-mobile").value.trim();
+        const myMob = sanitizeDigits(document.getElementById("my-mobile").value);
+        const partnerMob = sanitizeDigits(document.getElementById("partner-mobile").value);
         if (pass !== PASSCODE) return alert("Galat passcode!");
-        if (!myMob || !partnerMob) return alert("Dono mobile numbers daalein.");
+        if (myMob.length < 6 || partnerMob.length < 6) return alert("Sahi mobile numbers daalein.");
 
         myMobile = myMob;
         partnerMobile = partnerMob;
@@ -240,6 +258,8 @@
             for (const rec of pending) {
                 if (rec.kind === "text") conn.send({ type: "text", content: rec.content, id: rec.id });
                 if (rec.kind === "missed_call") conn.send({ type: "missed_call", id: rec.id, mode: rec.mode, ts: rec.ts });
+                rec.delivered = true;
+                await saveRecord(rec, true);
             }
         }
         alert("Sync complete.");
@@ -254,39 +274,48 @@
         a.href = url;
         a.download = `zween2x-backup-${Date.now()}.json`;
         a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
     }
 
     async function importBackup() {
-        const file = document.getElementById("restore-input").files[0];
+        const input = document.getElementById("restore-input");
+        const file = input.files && input.files[0];
         if (!file) return;
-        const text = await file.text();
-        const parsed = JSON.parse(text);
-        if (!Array.isArray(parsed.records)) return alert("Invalid backup file.");
-        for (const rec of parsed.records) {
-            if (rec && rec.id) await saveRecord({ ...rec, pairKey: activePairKey || rec.pairKey }, true);
+        try {
+            const parsed = JSON.parse(await file.text());
+            if (!Array.isArray(parsed.records)) return alert("Invalid backup file.");
+            for (const rec of parsed.records) {
+                if (rec && rec.id) await saveRecord({ ...rec, pairKey: activePairKey || rec.pairKey }, true);
+            }
+            await renderSavedHistory();
+            alert("Backup restore ho gaya.");
+        } catch (_) {
+            alert("Backup file read nahi ho saki.");
+        } finally {
+            input.value = "";
         }
-        await renderSavedHistory();
-        alert("Backup restore ho gaya.");
     }
 
     function requestNotification() {
         if ("Notification" in window) {
             Notification.requestPermission().then(p => {
                 if (p === "granted") alert("Notifications ON ho gayi.");
-            });
+            }).catch(() => {});
         }
     }
 
     function showNotification(title, body) {
         if ("Notification" in window && Notification.permission === "granted" && document.hidden) {
-            new Notification(title, { body });
+            try { new Notification(title, { body }); } catch (_) {}
         }
     }
 
     function initConnection(myMob, partnerMob) {
         const myID = "zween2x-num-" + myMob;
         const targetID = "zween2x-num-" + partnerMob;
-        if (peer) peer.destroy();
+        if (peer && !peer.destroyed) {
+            try { peer.destroy(); } catch (_) {}
+        }
         peer = new Peer(myID);
 
         peer.on("open", () => {
@@ -298,7 +327,7 @@
         peer.on("error", () => {
             setStatus("Status: Retrying...", "#f59e0b");
             clearTimeout(retryTimer);
-            retryTimer = setTimeout(() => initConnection(myMob, partnerMob), 4000);
+            retryTimer = setTimeout(() => initConnection(myMob, partnerMob), 4500);
         });
 
         peer.on("connection", connection => {
@@ -309,7 +338,8 @@
         peer.on("call", async call => {
             callAnswered = false;
             showNotification("z.ween2x Call", "Incoming call...");
-            const timeout = setTimeout(async () => {
+            clearTimeout(incomingCallTimer);
+            incomingCallTimer = setTimeout(async () => {
                 if (!callAnswered) {
                     const rec = { id: "mc-" + Date.now(), pairKey: activePairKey, kind: "missed_call", sender: "partner", mode: "Incoming Call", ts: Date.now(), delivered: true };
                     await saveRecord(rec);
@@ -319,14 +349,18 @@
 
             if (confirm("Incoming call accept karein?")) {
                 callAnswered = true;
-                clearTimeout(timeout);
-                localStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
-                document.getElementById("localVideo").srcObject = localStream;
-                call.answer(localStream);
-                call.on("stream", s => document.getElementById("remoteVideo").srcObject = s);
-                currentCall = call;
+                clearTimeout(incomingCallTimer);
+                try {
+                    localStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+                    document.getElementById("localVideo").srcObject = localStream;
+                    call.answer(localStream);
+                    call.on("stream", s => { document.getElementById("remoteVideo").srcObject = s; });
+                    currentCall = call;
+                } catch (_) {
+                    alert("Camera/Mic permission allow karein.");
+                }
             } else {
-                clearTimeout(timeout);
+                clearTimeout(incomingCallTimer);
                 const rec = { id: "mc-" + Date.now(), pairKey: activePairKey, kind: "missed_call", sender: "partner", mode: "Missed Incoming Call", ts: Date.now(), delivered: true };
                 await saveRecord(rec);
                 appendMissedCall(rec);
@@ -338,9 +372,11 @@
         clearTimeout(retryTimer);
         if (!peer || peer.destroyed) return;
         if (!conn || !conn.open) {
-            conn = peer.connect(targetID);
-            setupChat();
-            retryTimer = setTimeout(() => tryConnect(targetID), 4000);
+            try {
+                conn = peer.connect(targetID);
+                setupChat();
+            } catch (_) {}
+            retryTimer = setTimeout(() => tryConnect(targetID), 4500);
         }
     }
 
@@ -365,6 +401,7 @@
         conn.on("close", () => {
             setStatus("Status: Offline", "#ef4444");
             updatePresenceUI(false, partnerLastSeen);
+            if (partnerMobile) retryTimer = setTimeout(() => tryConnect("zween2x-num-" + partnerMobile), 3500);
         });
 
         conn.on("data", async data => {
@@ -409,19 +446,33 @@
         heartbeatTimer = setInterval(() => sendHeartbeat(!document.hidden), 6000);
         presenceCheckTimer = setInterval(() => {
             if (!partnerLastSeen) return;
-            const stale = Date.now() - partnerLastSeen > 15000;
+            const stale = Date.now() - partnerLastSeen > 16000;
             updatePresenceUI(!stale && partnerActive, partnerLastSeen);
         }, 5000);
     }
 
     function sendHeartbeat(active) {
-        if (conn && conn.open) conn.send({ type: "ping", active, ts: Date.now() });
+        if (conn && conn.open) {
+            try { conn.send({ type: "ping", active, ts: Date.now() }); } catch (_) {}
+        }
         pushCloudPresence(active);
     }
 
     function setupVisibilityListeners() {
-        document.addEventListener("visibilitychange", () => sendHeartbeat(!document.hidden));
-        window.addEventListener("beforeunload", () => sendHeartbeat(false));
+        document.removeEventListener("visibilitychange", onVisChange);
+        window.removeEventListener("beforeunload", onUnload);
+        document.addEventListener("visibilitychange", onVisChange);
+        window.addEventListener("beforeunload", onUnload);
+    }
+
+    function onVisChange() {
+        const active = !document.hidden;
+        sendHeartbeat(active);
+        if (active) pullCloudSync();
+    }
+
+    function onUnload() {
+        sendHeartbeat(false);
     }
 
     function updatePresenceUI(isOnline, lastSeenTs) {
@@ -466,7 +517,9 @@
         const rec = { id: msgId, pairKey: activePairKey, kind: "text", sender: "me", content: text, edited: false, ts: Date.now(), delivered: connected };
         await saveRecord(rec);
         appendMsg(text, "me", msgId, false);
-        if (connected) conn.send({ type: "text", content: text, id: msgId });
+        if (connected) {
+            try { conn.send({ type: "text", content: text, id: msgId }); } catch (_) {}
+        }
         input.value = "";
     }
 
@@ -485,7 +538,9 @@
                 await saveRecord(found);
             }
             updateMsgUI(msgId, cleaned);
-            if (conn && conn.open) conn.send({ type: "edit", id: msgId, newContent: cleaned });
+            if (conn && conn.open) {
+                try { conn.send({ type: "edit", id: msgId, newContent: cleaned }); } catch (_) {}
+            }
         }
     }
 
@@ -554,7 +609,7 @@
             const payload = { id: fileId, type: "file", fileName: file.name, fileType: file.type, buffer: e.target.result };
             const rec = { ...payload, pairKey: activePairKey, kind: "file", sender: "me", ts: Date.now(), delivered: true };
             await saveRecord(rec);
-            conn.send(payload);
+            try { conn.send(payload); } catch (_) {}
             appendFile(rec, "me");
             input.value = "";
         };
@@ -590,18 +645,22 @@
     }
 
     async function startCall(video) {
-        const partnerMob = localStorage.getItem("zw_partner_mobile");
+        const partnerMob = sanitizeDigits(localStorage.getItem("zw_partner_mobile") || DEFAULT_PARTNER_MOBILE);
         if (!partnerMob || !peer) return alert("Pehle login aur connect karein.");
         if (!conn || !conn.open) {
             const rec = { id: "mc-" + Date.now(), pairKey: activePairKey, kind: "missed_call", sender: "me", mode: video ? "Unanswered Video Call" : "Unanswered Audio Call", ts: Date.now(), delivered: false };
             await saveRecord(rec);
             appendMissedCall(rec);
         }
-        localStream = await navigator.mediaDevices.getUserMedia({ video, audio: true });
-        document.getElementById("localVideo").srcObject = localStream;
-        const call = peer.call("zween2x-num-" + partnerMob, localStream);
-        call.on("stream", s => document.getElementById("remoteVideo").srcObject = s);
-        currentCall = call;
+        try {
+            localStream = await navigator.mediaDevices.getUserMedia({ video, audio: true });
+            document.getElementById("localVideo").srcObject = localStream;
+            const call = peer.call("zween2x-num-" + partnerMob, localStream);
+            call.on("stream", s => { document.getElementById("remoteVideo").srcObject = s; });
+            currentCall = call;
+        } catch (_) {
+            alert("Camera/Mic permission allow karein.");
+        }
     }
 
     function toggleRecording() {
@@ -618,6 +677,7 @@
                 a.href = url;
                 a.download = "zween2x-call.webm";
                 a.click();
+                setTimeout(() => URL.revokeObjectURL(url), 1000);
             };
             mediaRecorder.start();
             btn.innerText = "🔴 Stop";
@@ -628,8 +688,16 @@
     }
 
     function endCall() {
-        if (currentCall) currentCall.close();
-        if (localStream) localStream.getTracks().forEach(t => t.stop());
+        if (currentCall) {
+            try { currentCall.close(); } catch (_) {}
+            currentCall = null;
+        }
+        if (localStream) {
+            localStream.getTracks().forEach(t => t.stop());
+            localStream = null;
+        }
+        document.getElementById("localVideo").srcObject = null;
+        document.getElementById("remoteVideo").srcObject = null;
     }
 </script>
 </body>
