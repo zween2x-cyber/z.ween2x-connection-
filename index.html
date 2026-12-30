@@ -51,7 +51,7 @@
 
     <header>
         <h1>z.ween2x connection</h1>
-        <p style="color:#94a3b8; font-size:11px;">P2P + Missed Call Log + Offline Sync</p>
+        <p style="color:#94a3b8; font-size:11px;">P2P + Missed Call Log + Cloud Sync</p>
     </header>
 
     <div class="card">
@@ -89,13 +89,12 @@
         </div>
         <label for="file-input" class="file-btn">📷 Share Photo / Video (Max ~4MB safe)</label>
         <input type="file" id="file-input" onchange="sendFile()" hidden>
-        <p id="sync-note" class="note">Local DB active. Free cloud sync URL set karne par kisi bhi device par restore hoga.</p>
+        <p id="sync-note" class="note">Free Cloud Sync ON: kisi bhi device par messages & missed calls restore honge.</p>
     </div>
 
 <script>
     const PASSCODE = "#zween2x-601219";
-    // Optional Free Firebase Realtime DB base URL (no trailing slash), e.g. "https://your-app-default-rtdb.firebaseio.com"
-    const CLOUD_SYNC_URL = "";
+    const CLOUD_SYNC_URL = "https://zween-1219-default-rtdb.asia-southeast1.firebasedatabase.app";
     const DB_NAME = "zween2x_db";
     const STORE_NAME = "history";
     const MAX_FILE_BYTES = 4 * 1024 * 1024;
@@ -111,9 +110,6 @@
         const partnerMob = localStorage.getItem("zw_partner_mobile");
         if (myMob) document.getElementById("my-mobile").value = myMob;
         if (partnerMob) document.getElementById("partner-mobile").value = partnerMob;
-        if (CLOUD_SYNC_URL) {
-            document.getElementById("sync-note").innerText = "Free Cloud Sync ON: kisi bhi device par messages & missed calls restore honge.";
-        }
     };
 
     function openDB() {
