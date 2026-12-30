@@ -13,6 +13,9 @@
         #login-overlay { position: fixed; inset: 0; background: #090d16; z-index: 999; display: flex; align-items: center; justify-content: center; padding: 20px; }
         .login-box { background: #1e293b; padding: 24px; border-radius: 12px; width: 100%; max-width: 360px; text-align: center; border: 1px solid #334155; }
         .card { background: #1e293b; padding: 12px; border-radius: 10px; margin: 10px; border: 1px solid #334155; }
+        .status-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
+        .presence-pill { font-size: 12px; padding: 4px 10px; border-radius: 999px; background: #0f172a; border: 1px solid #334155; color: #94a3b8; }
+        .presence-pill.online { color: #10b981; border-color: #10b981; }
         input { width: 100%; padding: 10px; margin: 6px 0; border-radius: 6px; border: 1px solid #334155; background: #0f172a; color: #fff; font-size: 14px; text-align: center; }
         button { background: #0284c7; color: #fff; border: none; padding: 10px; border-radius: 6px; cursor: pointer; font-weight: bold; width: 100%; margin-top: 5px; }
         .controls { text-align: center; padding: 0 10px; }
@@ -21,13 +24,14 @@
         .btn-danger { background: #ef4444; width: auto; display: inline-block; padding: 8px 12px; }
         .video-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; padding: 10px; }
         video { width: 100%; height: 150px; background: #000; border-radius: 8px; object-fit: cover; }
-        #messages { height: 220px; overflow-y: auto; border: 1px solid #334155; padding: 10px; border-radius: 8px; background: #0f172a; text-align: left; font-size: 14px; }
+        #messages { height: 240px; overflow-y: auto; border: 1px solid #334155; padding: 10px; border-radius: 8px; background: #0f172a; text-align: left; font-size: 14px; }
         .msg { margin-bottom: 8px; padding: 8px 12px; border-radius: 8px; max-width: 82%; word-break: break-word; }
         .me { background: #0369a1; margin-left: auto; text-align: right; }
         .partner { background: #334155; }
         .edited-tag { font-size: 10px; opacity: 0.7; margin-left: 6px; }
         .edit-btn { font-size: 11px; background: transparent; color: #e2e8f0; width: auto; padding: 0; margin-left: 8px; text-decoration: underline; display: inline; }
         .file-btn { display: block; background: #475569; padding: 8px; border-radius: 6px; cursor: pointer; font-size: 12px; text-align: center; margin-top: 8px; }
+        .note { font-size: 11px; color: #94a3b8; margin-top: 6px; text-align: center; }
     </style>
 </head>
 <body>
@@ -44,12 +48,15 @@
 
     <header>
         <h1>z.ween2x connection</h1>
-        <p style="color:#94a3b8; font-size:11px;">Direct P2P Connection (Edit-Only Chat)</p>
+        <p style="color:#94a3b8; font-size:11px;">Direct P2P + Local History + Presence</p>
     </header>
 
     <div class="card">
         <button onclick="requestNotification()" style="background:#f59e0b; color:#000;">🔔 Enable Notifications</button>
-        <p id="status" style="color:#ef4444; font-size:12px; margin-top:8px;">Status: Offline</p>
+        <div class="status-row">
+            <span id="status" style="color:#ef4444; font-size:12px;">Status: Offline</span>
+            <span id="presence" class="presence-pill">Partner: Unknown</span>
+        </div>
     </div>
 
     <div class="controls">
@@ -70,14 +77,21 @@
             <input type="text" id="msg-input" placeholder="Message / Emoji likhein..." style="margin:0;">
             <button onclick="sendMessage()" style="width:auto; margin:0; padding:0 16px;">Send</button>
         </div>
-        <label for="file-input" class="file-btn">📷 Share Photo / Video</label>
+        <label for="file-input" class="file-btn">📷 Share Photo / Video (Max ~4MB safe)</label>
         <input type="file" id="file-input" onchange="sendFile()" hidden>
+        <p class="note">Chat & chhote media is browser me save rehte hain (delete option nahi).</p>
     </div>
 
 <script>
     const PASSCODE = "#zween2x-601219";
+    const DB_NAME = "zween2x_db";
+    const STORE_NAME = "history";
+    const MAX_FILE_BYTES = 4 * 1024 * 1024;
+
     let peer = null, conn = null, currentCall = null, localStream = null;
     let mediaRecorder = null, recordedChunks = [], retryTimer = null;
+    let heartbeatTimer = null, presenceCheckTimer = null;
+    let activePairKey = "", partnerLastSeen = 0, partnerActive = false;
 
     window.onload = () => {
         const myMob = localStorage.getItem("zw_my_mobile");
@@ -85,6 +99,38 @@
         if (myMob) document.getElementById("my-mobile").value = myMob;
         if (partnerMob) document.getElementById("partner-mobile").value = partnerMob;
     };
+
+    function openDB() {
+        return new Promise((resolve, reject) => {
+            const req = indexedDB.open(DB_NAME, 1);
+            req.onupgradeneeded = () => {
+                const db = req.result;
+                if (!db.objectStoreNames.contains(STORE_NAME)) {
+                    const store = db.createObjectStore(STORE_NAME, { keyPath: "id" });
+                    store.createIndex("pairKey", "pairKey", { unique: false });
+                }
+            };
+            req.onsuccess = () => resolve(req.result);
+            req.onerror = () => reject(req.error);
+        });
+    }
+
+    async function saveRecord(record) {
+        const db = await openDB();
+        const tx = db.transaction(STORE_NAME, "readwrite");
+        tx.objectStore(STORE_NAME).put(record);
+    }
+
+    async function loadHistory(pairKey) {
+        const db = await openDB();
+        const tx = db.transaction(STORE_NAME, "readonly");
+        const idx = tx.objectStore(STORE_NAME).index("pairKey");
+        return new Promise(resolve => {
+            const req = idx.getAll(pairKey);
+            req.onsuccess = () => resolve((req.result || []).sort((a, b) => a.ts - b.ts));
+            req.onerror = () => resolve([]);
+        });
+    }
 
     function checkAuth() {
         const pass = document.getElementById("passcode").value.trim();
@@ -95,8 +141,25 @@
 
         localStorage.setItem("zw_my_mobile", myMob);
         localStorage.setItem("zw_partner_mobile", partnerMob);
+        activePairKey = [myMob, partnerMob].sort().join("_");
+
         document.getElementById("login-overlay").style.display = "none";
+        renderSavedHistory();
         initConnection(myMob, partnerMob);
+        setupVisibilityListeners();
+    }
+
+    async function renderSavedHistory() {
+        const box = document.getElementById("messages");
+        box.innerHTML = "";
+        const records = await loadHistory(activePairKey);
+        for (const rec of records) {
+            if (rec.kind === "text") {
+                appendMsg(rec.content, rec.sender, rec.id, rec.edited);
+            } else if (rec.kind === "file") {
+                appendFile(rec, rec.sender);
+            }
+        }
     }
 
     function requestNotification() {
@@ -108,7 +171,7 @@
     }
 
     function showNotification(title, body) {
-        if ("Notification" in window && Notification.permission === "granted") {
+        if ("Notification" in window && Notification.permission === "granted" && document.hidden) {
             new Notification(title, { body });
         }
     }
@@ -132,7 +195,6 @@
 
         peer.on("connection", connection => {
             conn = connection;
-            showNotification("z.ween2x connection", "Partner online aa gaya.");
             setupChat();
         });
 
@@ -160,19 +222,85 @@
 
     function setupChat() {
         if (!conn) return;
-        conn.on("open", () => setStatus("Status: Connected to Partner!", "#10b981"));
-        conn.on("close", () => setStatus("Status: Offline", "#ef4444"));
-        conn.on("data", data => {
+        conn.on("open", () => {
+            setStatus("Status: Connected to Partner!", "#10b981");
+            startPresenceLoops();
+            sendHeartbeat(!document.hidden);
+        });
+
+        conn.on("close", () => {
+            setStatus("Status: Offline", "#ef4444");
+            updatePresenceUI(false, partnerLastSeen);
+        });
+
+        conn.on("data", async data => {
+            if (!data || !data.type) return;
+            if (data.type === "ping") {
+                partnerLastSeen = Date.now();
+                partnerActive = Boolean(data.active);
+                updatePresenceUI(partnerActive, partnerLastSeen);
+                return;
+            }
             if (data.type === "text") {
-                appendMsg(data.content, "partner", data.id);
+                const rec = { id: data.id, pairKey: activePairKey, kind: "text", sender: "partner", content: data.content, edited: false, ts: Date.now() };
+                await saveRecord(rec);
+                appendMsg(data.content, "partner", data.id, false);
                 showNotification("Naya Message", data.content);
             } else if (data.type === "edit") {
+                const records = await loadHistory(activePairKey);
+                const found = records.find(r => r.id === data.id);
+                if (found) {
+                    found.content = data.newContent;
+                    found.edited = true;
+                    await saveRecord(found);
+                }
                 updateMsgUI(data.id, data.newContent);
             } else if (data.type === "file") {
-                appendFile(data, "partner");
+                const rec = { id: data.id, pairKey: activePairKey, kind: "file", sender: "partner", fileName: data.fileName, fileType: data.fileType, buffer: data.buffer, ts: Date.now() };
+                await saveRecord(rec);
+                appendFile(rec, "partner");
                 showNotification("Media", "Nayi file aayi hai.");
             }
         });
+    }
+
+    function startPresenceLoops() {
+        clearInterval(heartbeatTimer);
+        clearInterval(presenceCheckTimer);
+
+        heartbeatTimer = setInterval(() => sendHeartbeat(!document.hidden), 6000);
+        presenceCheckTimer = setInterval(() => {
+            if (!partnerLastSeen) return;
+            const stale = Date.now() - partnerLastSeen > 15000;
+            updatePresenceUI(!stale && partnerActive, partnerLastSeen);
+        }, 5000);
+    }
+
+    function sendHeartbeat(active) {
+        if (conn && conn.open) {
+            conn.send({ type: "ping", active, ts: Date.now() });
+        }
+    }
+
+    function setupVisibilityListeners() {
+        document.addEventListener("visibilitychange", () => sendHeartbeat(!document.hidden));
+        window.addEventListener("beforeunload", () => sendHeartbeat(false));
+    }
+
+    function updatePresenceUI(isOnline, lastSeenTs) {
+        const el = document.getElementById("presence");
+        if (isOnline) {
+            el.className = "presence-pill online";
+            el.innerText = "Partner: Online";
+        } else {
+            el.className = "presence-pill";
+            if (lastSeenTs) {
+                const timeStr = new Date(lastSeenTs).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+                el.innerText = "Partner: Offline (Last " + timeStr + ")";
+            } else {
+                el.innerText = "Partner: Offline";
+            }
+        }
     }
 
     function setStatus(text, color) {
@@ -181,25 +309,34 @@
         el.style.color = color;
     }
 
-    function sendMessage() {
+    async function sendMessage() {
         const input = document.getElementById("msg-input");
         const text = input.value.trim();
         if (!text || !conn || !conn.open) return alert("Pehle partner se connect ho jaane dein.");
-        const msgId = "msg-" + Date.now();
+        const msgId = "msg-" + Date.now() + "-" + Math.random().toString(36).slice(2, 6);
+        const rec = { id: msgId, pairKey: activePairKey, kind: "text", sender: "me", content: text, edited: false, ts: Date.now() };
+        await saveRecord(rec);
         conn.send({ type: "text", content: text, id: msgId });
-        appendMsg(text, "me", msgId);
+        appendMsg(text, "me", msgId, false);
         input.value = "";
     }
 
-    function editMessage(msgId) {
+    async function editMessage(msgId) {
         const div = document.getElementById(msgId);
         if (!div) return;
         const oldText = div.getAttribute("data-text");
         const newText = prompt("Message edit karein:", oldText);
-        if (newText && newText !== oldText) {
-            div.setAttribute("data-text", newText);
-            updateMsgUI(msgId, newText);
-            if (conn && conn.open) conn.send({ type: "edit", id: msgId, newContent: newText });
+        if (newText && newText.trim() && newText !== oldText) {
+            const cleaned = newText.trim();
+            const records = await loadHistory(activePairKey);
+            const found = records.find(r => r.id === msgId);
+            if (found) {
+                found.content = cleaned;
+                found.edited = true;
+                await saveRecord(found);
+            }
+            updateMsgUI(msgId, cleaned);
+            if (conn && conn.open) conn.send({ type: "edit", id: msgId, newContent: cleaned });
         }
     }
 
@@ -217,7 +354,7 @@
         }
     }
 
-    function appendMsg(msg, sender, msgId) {
+    function appendMsg(msg, sender, msgId, edited) {
         const box = document.getElementById("messages");
         const div = document.createElement("div");
         div.className = `msg ${sender}`;
@@ -228,6 +365,13 @@
         body.className = "msg-body";
         body.innerText = msg;
         div.appendChild(body);
+
+        if (edited) {
+            const tag = document.createElement("span");
+            tag.className = "edited-tag";
+            tag.innerText = "(edited)";
+            div.appendChild(tag);
+        }
 
         if (sender === "me") {
             const btn = document.createElement("button");
@@ -241,13 +385,20 @@
     }
 
     function sendFile() {
-        const file = document.getElementById("file-input").files[0];
+        const input = document.getElementById("file-input");
+        const file = input.files && input.files[0];
         if (!file || !conn || !conn.open) return alert("File bhejne ke liye connection active hona chahiye.");
+        if (file.size > MAX_FILE_BYTES) return alert("4MB se chhoti file chunein taaki browser hang na ho.");
+
         const reader = new FileReader();
-        reader.onload = e => {
-            const payload = { type: "file", fileName: file.name, fileType: file.type, buffer: e.target.result };
+        reader.onload = async e => {
+            const fileId = "file-" + Date.now() + "-" + Math.random().toString(36).slice(2, 6);
+            const payload = { id: fileId, type: "file", fileName: file.name, fileType: file.type, buffer: e.target.result };
+            const rec = { ...payload, pairKey: activePairKey, kind: "file", sender: "me", ts: Date.now() };
+            await saveRecord(rec);
             conn.send(payload);
-            appendFile(payload, "me");
+            appendFile(rec, "me");
+            input.value = "";
         };
         reader.readAsDataURL(file);
     }
@@ -262,6 +413,12 @@
             img.style.maxWidth = "100%";
             img.style.borderRadius = "6px";
             div.appendChild(img);
+        } else if (data.fileType && data.fileType.startsWith("video/")) {
+            const vid = document.createElement("video");
+            vid.src = data.buffer;
+            vid.controls = true;
+            vid.style.height = "auto";
+            div.appendChild(vid);
         } else {
             const a = document.createElement("a");
             a.href = data.buffer;
