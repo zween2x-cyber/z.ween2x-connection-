@@ -1,0 +1,316 @@
+<!DOCTYPE html>
+<html lang="hi">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>z.ween2x connection</title>
+    <script src="https://unpkg.com/peerjs@1.5.2/dist/peerjs.min.js"></script>
+    <style>
+        * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Apple Color Emoji", sans-serif; }
+        body { background: #090d16; color: #f8fafc; display: flex; flex-direction: column; min-height: 100vh; }
+        header { background: #1e293b; padding: 12px; text-align: center; border-bottom: 1px solid #334155; }
+        h1 { color: #38bdf8; font-size: 18px; }
+        #login-overlay { position: fixed; inset: 0; background: #090d16; z-index: 999; display: flex; align-items: center; justify-content: center; padding: 20px; }
+        .login-box { background: #1e293b; padding: 24px; border-radius: 12px; width: 100%; max-width: 360px; text-align: center; border: 1px solid #334155; }
+        .card { background: #1e293b; padding: 12px; border-radius: 10px; margin: 10px; border: 1px solid #334155; }
+        input { width: 100%; padding: 10px; margin: 6px 0; border-radius: 6px; border: 1px solid #334155; background: #0f172a; color: #fff; font-size: 14px; text-align: center; }
+        button { background: #0284c7; color: #fff; border: none; padding: 10px; border-radius: 6px; cursor: pointer; font-weight: bold; width: 100%; margin-top: 5px; }
+        .controls { text-align: center; padding: 0 10px; }
+        .btn-call { background: #10b981; width: auto; display: inline-block; padding: 8px 12px; }
+        .btn-rec { background: #8b5cf6; width: auto; display: inline-block; padding: 8px 12px; }
+        .btn-danger { background: #ef4444; width: auto; display: inline-block; padding: 8px 12px; }
+        .video-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; padding: 10px; }
+        video { width: 100%; height: 150px; background: #000; border-radius: 8px; object-fit: cover; }
+        #messages { height: 220px; overflow-y: auto; border: 1px solid #334155; padding: 10px; border-radius: 8px; background: #0f172a; text-align: left; font-size: 14px; }
+        .msg { margin-bottom: 8px; padding: 8px 12px; border-radius: 8px; max-width: 82%; word-break: break-word; }
+        .me { background: #0369a1; margin-left: auto; text-align: right; }
+        .partner { background: #334155; }
+        .edited-tag { font-size: 10px; opacity: 0.7; margin-left: 6px; }
+        .edit-btn { font-size: 11px; background: transparent; color: #e2e8f0; width: auto; padding: 0; margin-left: 8px; text-decoration: underline; display: inline; }
+        .file-btn { display: block; background: #475569; padding: 8px; border-radius: 6px; cursor: pointer; font-size: 12px; text-align: center; margin-top: 8px; }
+    </style>
+</head>
+<body>
+    <div id="login-overlay">
+        <div class="login-box">
+            <h2 style="color:#38bdf8; margin-bottom:8px;">z.ween2x connection</h2>
+            <p style="font-size:12px; color:#94a3b8; margin-bottom:12px;">Passcode aur Mobile Numbers daalein</p>
+            <input type="password" id="passcode" placeholder="Security Passcode">
+            <input type="tel" id="my-mobile" placeholder="Apna Mobile Number">
+            <input type="tel" id="partner-mobile" placeholder="Partner Ka Mobile Number">
+            <button onclick="checkAuth()">Login & Connect</button>
+        </div>
+    </div>
+
+    <header>
+        <h1>z.ween2x connection</h1>
+        <p style="color:#94a3b8; font-size:11px;">Direct P2P Connection (Edit-Only Chat)</p>
+    </header>
+
+    <div class="card">
+        <button onclick="requestNotification()" style="background:#f59e0b; color:#000;">🔔 Enable Notifications</button>
+        <p id="status" style="color:#ef4444; font-size:12px; margin-top:8px;">Status: Offline</p>
+    </div>
+
+    <div class="controls">
+        <button onclick="startCall(true)" class="btn-call">📹 Video</button>
+        <button onclick="startCall(false)" class="btn-call">📞 Audio</button>
+        <button onclick="toggleRecording()" id="rec-btn" class="btn-rec">🎙️ Record</button>
+        <button onclick="endCall()" class="btn-danger">End</button>
+    </div>
+
+    <div class="video-grid">
+        <video id="localVideo" autoplay muted playsinline></video>
+        <video id="remoteVideo" autoplay playsinline></video>
+    </div>
+
+    <div class="card" style="flex:1; display:flex; flex-direction:column;">
+        <div id="messages"></div>
+        <div style="display:flex; gap:6px; margin-top:8px;">
+            <input type="text" id="msg-input" placeholder="Message / Emoji likhein..." style="margin:0;">
+            <button onclick="sendMessage()" style="width:auto; margin:0; padding:0 16px;">Send</button>
+        </div>
+        <label for="file-input" class="file-btn">📷 Share Photo / Video</label>
+        <input type="file" id="file-input" onchange="sendFile()" hidden>
+    </div>
+
+<script>
+    const PASSCODE = "#zween2x-601219";
+    let peer = null, conn = null, currentCall = null, localStream = null;
+    let mediaRecorder = null, recordedChunks = [], retryTimer = null;
+
+    window.onload = () => {
+        const myMob = localStorage.getItem("zw_my_mobile");
+        const partnerMob = localStorage.getItem("zw_partner_mobile");
+        if (myMob) document.getElementById("my-mobile").value = myMob;
+        if (partnerMob) document.getElementById("partner-mobile").value = partnerMob;
+    };
+
+    function checkAuth() {
+        const pass = document.getElementById("passcode").value.trim();
+        const myMob = document.getElementById("my-mobile").value.trim();
+        const partnerMob = document.getElementById("partner-mobile").value.trim();
+        if (pass !== PASSCODE) return alert("Galat passcode!");
+        if (!myMob || !partnerMob) return alert("Dono mobile numbers daalein.");
+
+        localStorage.setItem("zw_my_mobile", myMob);
+        localStorage.setItem("zw_partner_mobile", partnerMob);
+        document.getElementById("login-overlay").style.display = "none";
+        initConnection(myMob, partnerMob);
+    }
+
+    function requestNotification() {
+        if ("Notification" in window) {
+            Notification.requestPermission().then(p => {
+                if (p === "granted") alert("Notifications ON ho gayi.");
+            });
+        }
+    }
+
+    function showNotification(title, body) {
+        if ("Notification" in window && Notification.permission === "granted") {
+            new Notification(title, { body });
+        }
+    }
+
+    function initConnection(myMob, partnerMob) {
+        const myID = "zween2x-num-" + myMob;
+        const targetID = "zween2x-num-" + partnerMob;
+        if (peer) peer.destroy();
+        peer = new Peer(myID);
+
+        peer.on("open", () => {
+            setStatus("Status: Online | Connecting...", "#38bdf8");
+            tryConnect(targetID);
+        });
+
+        peer.on("error", () => {
+            setStatus("Status: Retrying...", "#f59e0b");
+            clearTimeout(retryTimer);
+            retryTimer = setTimeout(() => initConnection(myMob, partnerMob), 4000);
+        });
+
+        peer.on("connection", connection => {
+            conn = connection;
+            showNotification("z.ween2x connection", "Partner online aa gaya.");
+            setupChat();
+        });
+
+        peer.on("call", async call => {
+            showNotification("z.ween2x Call", "Incoming call...");
+            if (confirm("Incoming call accept karein?")) {
+                localStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+                document.getElementById("localVideo").srcObject = localStream;
+                call.answer(localStream);
+                call.on("stream", s => document.getElementById("remoteVideo").srcObject = s);
+                currentCall = call;
+            }
+        });
+    }
+
+    function tryConnect(targetID) {
+        clearTimeout(retryTimer);
+        if (!peer || peer.destroyed) return;
+        if (!conn || !conn.open) {
+            conn = peer.connect(targetID);
+            setupChat();
+            retryTimer = setTimeout(() => tryConnect(targetID), 4000);
+        }
+    }
+
+    function setupChat() {
+        if (!conn) return;
+        conn.on("open", () => setStatus("Status: Connected to Partner!", "#10b981"));
+        conn.on("close", () => setStatus("Status: Offline", "#ef4444"));
+        conn.on("data", data => {
+            if (data.type === "text") {
+                appendMsg(data.content, "partner", data.id);
+                showNotification("Naya Message", data.content);
+            } else if (data.type === "edit") {
+                updateMsgUI(data.id, data.newContent);
+            } else if (data.type === "file") {
+                appendFile(data, "partner");
+                showNotification("Media", "Nayi file aayi hai.");
+            }
+        });
+    }
+
+    function setStatus(text, color) {
+        const el = document.getElementById("status");
+        el.innerText = text;
+        el.style.color = color;
+    }
+
+    function sendMessage() {
+        const input = document.getElementById("msg-input");
+        const text = input.value.trim();
+        if (!text || !conn || !conn.open) return alert("Pehle partner se connect ho jaane dein.");
+        const msgId = "msg-" + Date.now();
+        conn.send({ type: "text", content: text, id: msgId });
+        appendMsg(text, "me", msgId);
+        input.value = "";
+    }
+
+    function editMessage(msgId) {
+        const div = document.getElementById(msgId);
+        if (!div) return;
+        const oldText = div.getAttribute("data-text");
+        const newText = prompt("Message edit karein:", oldText);
+        if (newText && newText !== oldText) {
+            div.setAttribute("data-text", newText);
+            updateMsgUI(msgId, newText);
+            if (conn && conn.open) conn.send({ type: "edit", id: msgId, newContent: newText });
+        }
+    }
+
+    function updateMsgUI(msgId, newText) {
+        const div = document.getElementById(msgId);
+        if (!div) return;
+        div.setAttribute("data-text", newText);
+        const body = div.querySelector(".msg-body");
+        if (body) body.innerText = newText;
+        if (!div.querySelector(".edited-tag")) {
+            const tag = document.createElement("span");
+            tag.className = "edited-tag";
+            tag.innerText = "(edited)";
+            div.appendChild(tag);
+        }
+    }
+
+    function appendMsg(msg, sender, msgId) {
+        const box = document.getElementById("messages");
+        const div = document.createElement("div");
+        div.className = `msg ${sender}`;
+        div.id = msgId;
+        div.setAttribute("data-text", msg);
+
+        const body = document.createElement("span");
+        body.className = "msg-body";
+        body.innerText = msg;
+        div.appendChild(body);
+
+        if (sender === "me") {
+            const btn = document.createElement("button");
+            btn.className = "edit-btn";
+            btn.innerText = "Edit";
+            btn.onclick = () => editMessage(msgId);
+            div.appendChild(btn);
+        }
+        box.appendChild(div);
+        box.scrollTop = box.scrollHeight;
+    }
+
+    function sendFile() {
+        const file = document.getElementById("file-input").files[0];
+        if (!file || !conn || !conn.open) return alert("File bhejne ke liye connection active hona chahiye.");
+        const reader = new FileReader();
+        reader.onload = e => {
+            const payload = { type: "file", fileName: file.name, fileType: file.type, buffer: e.target.result };
+            conn.send(payload);
+            appendFile(payload, "me");
+        };
+        reader.readAsDataURL(file);
+    }
+
+    function appendFile(data, sender) {
+        const box = document.getElementById("messages");
+        const div = document.createElement("div");
+        div.className = `msg ${sender}`;
+        if (data.fileType && data.fileType.startsWith("image/")) {
+            const img = document.createElement("img");
+            img.src = data.buffer;
+            img.style.maxWidth = "100%";
+            img.style.borderRadius = "6px";
+            div.appendChild(img);
+        } else {
+            const a = document.createElement("a");
+            a.href = data.buffer;
+            a.download = data.fileName || "file";
+            a.innerText = `📁 ${data.fileName || "Download"}`;
+            a.style.color = "#fff";
+            div.appendChild(a);
+        }
+        box.appendChild(div);
+        box.scrollTop = box.scrollHeight;
+    }
+
+    async function startCall(video) {
+        const partnerMob = localStorage.getItem("zw_partner_mobile");
+        if (!partnerMob || !peer) return alert("Pehle login aur connect karein.");
+        localStream = await navigator.mediaDevices.getUserMedia({ video, audio: true });
+        document.getElementById("localVideo").srcObject = localStream;
+        const call = peer.call("zween2x-num-" + partnerMob, localStream);
+        call.on("stream", s => document.getElementById("remoteVideo").srcObject = s);
+        currentCall = call;
+    }
+
+    function toggleRecording() {
+        const btn = document.getElementById("rec-btn");
+        if (!mediaRecorder || mediaRecorder.state === "inactive") {
+            if (!localStream) return alert("Pehle call start karein.");
+            recordedChunks = [];
+            mediaRecorder = new MediaRecorder(localStream);
+            mediaRecorder.ondataavailable = e => { if (e.data.size > 0) recordedChunks.push(e.data); };
+            mediaRecorder.onstop = () => {
+                const blob = new Blob(recordedChunks, { type: "video/webm" });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement("a");
+                a.href = url;
+                a.download = "zween2x-call.webm";
+                a.click();
+            };
+            mediaRecorder.start();
+            btn.innerText = "🔴 Stop";
+        } else {
+            mediaRecorder.stop();
+            btn.innerText = "🎙️ Record";
+        }
+    }
+
+    function endCall() {
+        if (currentCall) currentCall.close();
+        if (localStream) localStream.getTracks().forEach(t => t.stop());
+    }
+</script>
+</body>
+</html>
